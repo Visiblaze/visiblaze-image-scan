@@ -50,6 +50,13 @@ inputs:
       docker/api/Dockerfile). Lets Visiblaze trace the image's findings to the exact Dockerfile line.
     required: false
     default: ''
+  console-url:
+    description: >-
+      Your Visiblaze console, e.g. https://app.visiblaze.com. When set, the job log links to the scan
+      on the repository's Images tab after the verdict (https only; a scanner release without the link
+      ignores it).
+    required: false
+    default: ''
   verdict-timeout:
     description: How long to wait for the verdict, as a Go duration.
     required: false
@@ -119,6 +126,9 @@ runs:
         IN_NAME: ${{ inputs.name }}
         IN_DOCKERFILE: ${{ inputs.dockerfile }}
         IN_VERDICT_TIMEOUT: ${{ inputs.verdict-timeout }}
+        # Read by visiblaze-image submit as its --console-url default; an environment variable rather
+        # than the flag, so a pinned scanner that predates the link is not refused for an unknown flag.
+        VISIBLAZE_CONSOLE_URL: ${{ inputs.console-url }}
         IN_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
         IN_DRY_RUN: ${{ inputs.dry-run }}
         IN_SARIF_OUTPUT: ${{ inputs.sarif-output }}
