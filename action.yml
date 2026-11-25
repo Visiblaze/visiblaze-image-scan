@@ -1,0 +1,431 @@
+# Visiblaze image scan — judges a container image your workflow just built, before you push it.
+#
+# ── What it does ──
+#
+# Scans the image on your runner (packages with syft, secrets in every layer, ENV and build history,
+# image configuration and build commands), sends the scan to Visiblaze with this job's OIDC token,
+# and waits for the platform's verdict: CVEs matched against Visiblaze's feeds, judged by your
+# repository's policy, and signed. It exits 2 when the verdict blocks the image, so a `docker push`
+# placed after it never runs for a blocked image.
+#
+# ── What leaves your runner ──
+#
+# The scan payload (package names and versions, licences, secret findings as pattern id and
+# location, configuration findings, the image's digests) and its CycloneDX SBOM. Never the image,
+# its layers or a secret's value.
+#
+# ── What this costs you ──
+#
+# Three pinned downloads: the scanner, syft, and cosign to verify the scanner's signature. Every
+# one is checked against a digest in pins.env before it runs.
+name: Visiblaze image scan
+description: Scan a container image built in this job and gate on Visiblaze's verdict before it is pushed.
+author: Visiblaze
+
+inputs:
+  image:
+    description: "The image to scan: docker-archive:PATH (the output of docker save), oci-dir:PATH, or a registry reference."
+    required: true
+  tenant:
+    description: Visiblaze tenant id.
+    required: true
+  api-url:
+    description: The Visiblaze ingest gateway. Must be an origin listed in pins.env.
+    required: true
+  repo-key:
+    description: 'The repository the image was built from, "<provider>#<external_id>". Defaults to this GitHub repository.'
+    required: false
+    default: ''
+  platform:
+    description: The platform to scan when the image holds several, as os/arch. Defaults to the only one, else linux/amd64.
+    required: false
+    default: ''
+  name:
+    description: A display name for the image. Defaults to its tag.
+    required: false
+    default: ''
+  dockerfile:
+    description: >-
+      The repository-relative path of the Dockerfile the image was built from (for example
+      docker/api/Dockerfile). Lets Visiblaze trace the image's findings to the exact Dockerfile line.
+    required: false
+    default: ''
+  verdict-timeout:
+    description: How long to wait for the verdict, as a Go duration.
+    required: false
+    default: '120s'
+  fail-on-error:
+    description: >-
+      Fail the job when no verdict arrives or Visiblaze refuses the submission. False (the default)
+      warns and continues, so an outage on our side never stops your release. A blocked image
+      fails the job either way.
+    required: false
+    default: 'false'
+  dry-run:
+    description: Scan only, and send nothing.
+    required: false
+    default: 'false'
+  sarif-output:
+    description: Also write secret findings as SARIF 2.1.0 to this path.
+    required: false
+    default: ''
+
+outputs:
+  status:
+    description: "pass, warn, withheld (a fail the policy does not let block), blocked, no-verdict, error or dry-run."
+    value: ${{ steps.scan.outputs.status }}
+  decision:
+    description: The verdict's decision, pass, warn or fail. Empty without a verdict.
+    value: ${{ steps.scan.outputs.decision }}
+  blocks:
+    description: true when the verdict blocks the image.
+    value: ${{ steps.scan.outputs.blocks }}
+  scan-id:
+    description: The platform's id for this scan.
+    value: ${{ steps.scan.outputs.scan-id }}
+  config-digest:
+    description: The image's config digest (its image ID), which the verdict is keyed by.
+    value: ${{ steps.scan.outputs.config-digest }}
+  critical:
+    description: Critical CVEs in the verdict.
+    value: ${{ steps.scan.outputs.critical }}
+  high:
+    description: High CVEs in the verdict.
+    value: ${{ steps.scan.outputs.high }}
+  verdict-file:
+    description: The verdict as JSON.
+    value: ${{ steps.scan.outputs.verdict-file }}
+  sbom-file:
+    description: The CycloneDX SBOM.
+    value: ${{ steps.scan.outputs.sbom-file }}
+  sarif-file:
+    description: The SARIF file, when sarif-output was set.
+    value: ${{ steps.scan.outputs.sarif-file }}
+  scanner-version:
+    description: The scanner release that ran.
+    value: ${{ steps.scan.outputs.scanner-version }}
+
+runs:
+  using: composite
+  steps:
+    - id: scan
+      shell: bash
+      env:
+        IN_IMAGE: ${{ inputs.image }}
+        IN_TENANT: ${{ inputs.tenant }}
+        IN_API: ${{ inputs.api-url }}
+        IN_REPO_KEY: ${{ inputs.repo-key }}
+        IN_PLATFORM: ${{ inputs.platform }}
+        IN_NAME: ${{ inputs.name }}
+        IN_DOCKERFILE: ${{ inputs.dockerfile }}
+        IN_VERDICT_TIMEOUT: ${{ inputs.verdict-timeout }}
+        IN_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+        IN_DRY_RUN: ${{ inputs.dry-run }}
+        IN_SARIF_OUTPUT: ${{ inputs.sarif-output }}
+        ACTION_PATH: ${{ github.action_path }}
+        GH_REPO_ID: ${{ github.repository_id }}
+        GH_WORKSPACE: ${{ github.workspace }}
+        GH_EVENT: ${{ github.event_name }}
+        GH_REPOSITORY: ${{ github.repository }}
+        # The repository a pull request's head lives in. Differs from GH_REPOSITORY only for a pull
+        # request from a fork, the one case GitHub issues no OIDC token.
+        PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      run: |
+        set -uo pipefail
+
+        norm_bool() {
+          case "$(printf '%s' "$2" | tr 'A-Z' 'a-z')" in
+            true|yes|1|on)     printf 'true'  ;;
+            false|no|0|off|"") printf 'false' ;;
+            *) echo "::error::visiblaze-image: ${1} must be true or false, got '${2}'" >&2
+               printf 'invalid' ;;
+          esac
+        }
+        DRY_RUN="$(norm_bool dry-run "${IN_DRY_RUN}")"
+        FAIL_CLOSED="$(norm_bool fail-on-error "${IN_FAIL_ON_ERROR}")"
+        if [ "$DRY_RUN" = "invalid" ] || [ "$FAIL_CLOSED" = "invalid" ]; then
+          echo "status=error" >> "$GITHUB_OUTPUT"
+          exit 1
+        fi
+
+        # bail() is AVAILABILITY: no verdict in time, the platform refused the submission, a download
+        # failed. It warns and exits 0 unless fail-on-error is true, so an outage on our side never
+        # stops a release. Its first argument is the status output.
+        bail() {
+          local status="$1" level="$2"; shift 2
+          echo "::${level}::visiblaze-image: $*"
+          echo "status=${status}" >> "$GITHUB_OUTPUT"
+          if [ "${FAIL_CLOSED}" = "true" ]; then exit 1; fi
+          exit 0
+        }
+        # fatal() is INTEGRITY and caller error: a digest or signature that does not match, an
+        # unpinned download, an origin not allowed, an image that does not exist. It ignores
+        # fail-on-error: none of these is an outage, and passing one would let an unverified binary
+        # run or an unscanned image ship.
+        fatal() {
+          echo "::error::visiblaze-image: $*"
+          echo "status=error" >> "$GITHUB_OUTPUT"
+          exit 1
+        }
+
+        verify_sha256() {
+          local file="$1" expected="$2" actual=""
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "$file" | awk '{print $1}')"
+          elif command -v shasum >/dev/null 2>&1; then
+            actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+          else
+            fatal "no sha256sum or shasum on this runner — cannot verify a download, so nothing will be executed"
+          fi
+          if [ "$(printf '%s' "$actual" | tr 'A-Z' 'a-z')" != "$(printf '%s' "$expected" | tr 'A-Z' 'a-z')" ]; then
+            fatal "checksum mismatch for $(basename "$file") — expected ${expected}, got ${actual}. Nothing was executed. Either the pin is stale or the artefact changed; do not 'fix' this by updating the digest without finding out which."
+          fi
+        }
+
+        # pinned KEY prints a pins.env value, or fails when it is empty or UNSET. It reports nothing
+        # itself: it runs inside $(...), where a message would land in the variable, not the log.
+        pinned() {
+          local val
+          val="$(eval "printf '%s' \"\${${1}:-}\"")"
+          case "$val" in ''|UNSET) return 1 ;; esac
+          printf '%s' "$val"
+        }
+        need() {
+          local key
+          for key in "$@"; do
+            pinned "$key" >/dev/null || fatal "${key} is unset in pins.env — this action will not run without it pinned"
+          done
+        }
+
+        PINS="${ACTION_PATH}/pins.env"
+        [ -f "$PINS" ] || fatal "pins.env is missing from the action — refusing to download anything unpinned"
+        set -a
+        . "$PINS"
+        set +a
+        need SCANNER_VERSION SCANNER_BASE_URL SYFT_VERSION
+
+        # A Go duration, checked here: the scanner refuses anything else, and that refusal would
+        # surface as a failed submission, which fail-on-error=false waves through. A typo such as
+        # `120` must not turn the gate into "no verdict, carry on".
+        printf '%s' "${IN_VERDICT_TIMEOUT}" | grep -Eq '^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$' \
+          || fatal "verdict-timeout must be a Go duration such as 120s or 5m, got '${IN_VERDICT_TIMEOUT}'"
+
+        # Signature checking is not optional here. The release this action pins is signed, and an
+        # action commit that said otherwise would quietly drop the one check that says our release
+        # workflow, not just someone with the digest, produced the scanner.
+        [ "${SCANNER_SIGNED:-}" = "true" ] || fatal "pins.env does not require the scanner release signature (SCANNER_SIGNED=${SCANNER_SIGNED:-<unset>}); refusing to run an unsigned scanner"
+
+        case "$(uname -m)" in
+          x86_64|amd64)  ARCH=amd64; ARCH_KEY=AMD64 ;;
+          aarch64|arm64) ARCH=arm64; ARCH_KEY=ARM64 ;;
+          *) bail error error "unsupported runner architecture $(uname -m); Visiblaze publishes linux/amd64 and linux/arm64" ;;
+        esac
+        if [ "$(uname -s)" != "Linux" ]; then
+          bail error error "unsupported runner OS $(uname -s); Visiblaze publishes Linux builds only"
+        fi
+        need "SCANNER_SHA256_LINUX_${ARCH_KEY}" "SYFT_URL_LINUX_${ARCH_KEY}" "SYFT_SHA256_LINUX_${ARCH_KEY}"
+        SCANNER_SHA="$(pinned "SCANNER_SHA256_LINUX_${ARCH_KEY}")"
+        SYFT_URL="$(pinned "SYFT_URL_LINUX_${ARCH_KEY}")"
+        SYFT_SHA="$(pinned "SYFT_SHA256_LINUX_${ARCH_KEY}")"
+
+        # The image: one of the three sources the scanner reads. A path must exist: a typo would
+        # otherwise surface as a scanner error, which fail-on-error=false would wave through, and an
+        # image nobody scanned would be pushed.
+        case "$IN_IMAGE" in
+          docker-archive:*|oci-dir:*)
+            IMG_PATH="${IN_IMAGE#*:}"
+            [ -e "$IMG_PATH" ] || fatal "image ${IN_IMAGE}: ${IMG_PATH} does not exist. Build the image and docker save it before this step."
+            # The archive must be one this job produced: inside the checkout or the job's temp
+            # directory, after resolving symlinks. Anywhere else, on a self-hosted runner, is
+            # another job's files, and the scan would upload their package list as this image's.
+            if [ -d "$IMG_PATH" ]; then IMG_REAL="$(cd "$IMG_PATH" && pwd -P)"
+            else IMG_REAL="$(cd "$(dirname "$IMG_PATH")" && pwd -P)/$(basename "$IMG_PATH")"
+              [ -L "$IMG_PATH" ] && fatal "image ${IN_IMAGE}: ${IMG_PATH} is a symlink — pass the archive itself"
+            fi
+            IMG_OK=""
+            for ROOT in "${GH_WORKSPACE:-}" "${RUNNER_TEMP:-}"; do
+              [ -n "$ROOT" ] && [ -d "$ROOT" ] || continue
+              ROOT_REAL="$(cd "$ROOT" && pwd -P)"
+              case "$IMG_REAL" in "$ROOT_REAL"|"$ROOT_REAL"/*) IMG_OK=yes ;; esac
+            done
+            [ -n "$IMG_OK" ] || fatal "image ${IN_IMAGE}: ${IMG_REAL} is outside the checkout and the job's temp directory (RUNNER_TEMP) — save the image there"
+            ;;
+          ''|*[[:space:]]*) fatal "image must be docker-archive:PATH, oci-dir:PATH or a registry reference, got '${IN_IMAGE}'" ;;
+          *:*/*|*/*|*:*) ;;
+          *) fatal "image must be docker-archive:PATH, oci-dir:PATH or a registry reference, got '${IN_IMAGE}'" ;;
+        esac
+
+        # The token this job mints may only go to a Visiblaze endpoint this action commit lists.
+        case "$IN_API" in
+          https://*) ;;
+          *) fatal "api-url must be https, got '${IN_API}'" ;;
+        esac
+        API_ORIGIN="$(printf '%s' "$IN_API" | awk -F/ '{print $1"//"$3}')"
+        [ -n "${ALLOWED_API_ORIGINS:-}" ] || fatal "pins.env set no allowed origins — the file is truncated, mis-sourced, or has an unquoted multi-value ALLOWED_API_ORIGINS. Refusing to send anything."
+        API_OK=""
+        for ORIGIN in ${ALLOWED_API_ORIGINS:-}; do
+          if [ "$API_ORIGIN" = "$ORIGIN" ]; then API_OK="yes"; break; fi
+        done
+        [ -n "$API_OK" ] || fatal "api-url origin ${API_ORIGIN} is not one this action permits — scans may only be sent to a Visiblaze endpoint listed in pins.env"
+        [ -n "${IN_TENANT}" ] || fatal "tenant is required"
+
+        REPO_KEY="${IN_REPO_KEY:-github#${GH_REPO_ID}}"
+        WORK="$(mktemp -d)"
+        trap 'rm -rf "$WORK"' EXIT
+        OUT="${RUNNER_TEMP:-$WORK}/visiblaze-image"
+        mkdir -p "$OUT"
+
+        # ── The scanner: digest, then the release workflow's signature ──
+        SCANNER_TGZ="visiblaze-image_${SCANNER_VERSION}_linux_${ARCH}.tar.gz"
+        BASE="${SCANNER_BASE_URL%/}/${SCANNER_VERSION}"
+        echo "visiblaze-image: fetching scanner ${SCANNER_VERSION} (${ARCH})"
+        if ! curl -fsSL --retry 3 --retry-connrefused -o "${WORK}/${SCANNER_TGZ}" "${BASE}/${SCANNER_TGZ}"; then
+          bail error error "could not download ${SCANNER_TGZ} from ${BASE}"
+        fi
+        verify_sha256 "${WORK}/${SCANNER_TGZ}" "$SCANNER_SHA"
+
+        if [ "${SCANNER_SIGNED}" = "true" ]; then
+          need "COSIGN_URL_LINUX_${ARCH_KEY}" "COSIGN_SHA256_LINUX_${ARCH_KEY}" SCANNER_CERT_IDENTITY_REGEXP SCANNER_CERT_OIDC_ISSUER
+          COSIGN_URL="$(pinned "COSIGN_URL_LINUX_${ARCH_KEY}")"
+          COSIGN_SHA="$(pinned "COSIGN_SHA256_LINUX_${ARCH_KEY}")"
+          IDENTITY="$(pinned SCANNER_CERT_IDENTITY_REGEXP)"
+          ISSUER="$(pinned SCANNER_CERT_OIDC_ISSUER)"
+          if ! curl -fsSL --retry 3 --retry-connrefused -o "${WORK}/cosign" "${COSIGN_URL}"; then
+            bail error error "could not download cosign from ${COSIGN_URL} — the scanner's signature cannot be checked, so nothing will be executed"
+          fi
+          verify_sha256 "${WORK}/cosign" "${COSIGN_SHA}"
+          chmod +x "${WORK}/cosign"
+          if ! curl -fsSL --retry 3 --retry-connrefused -o "${WORK}/${SCANNER_TGZ}.sigstore.json" "${BASE}/${SCANNER_TGZ}.sigstore.json"; then
+            bail error error "could not download the signature bundle for ${SCANNER_TGZ} — refusing to run an unverified scanner"
+          fi
+          # --certificate-identity-regexp is not optional: without it cosign accepts a signature by
+          # anyone with a Sigstore identity.
+          if ! "${WORK}/cosign" verify-blob \
+                --bundle "${WORK}/${SCANNER_TGZ}.sigstore.json" \
+                --certificate-identity-regexp "${IDENTITY}" \
+                --certificate-oidc-issuer "${ISSUER}" \
+                "${WORK}/${SCANNER_TGZ}" >/dev/null 2>&1; then
+            fatal "visiblaze-image signature verification FAILED: the digest matched but the archive was not signed by the Visiblaze release workflow (${IDENTITY}). Do not proceed by relaxing this check."
+          fi
+          echo "visiblaze-image: scanner signature verified (Visiblaze release workflow)"
+        fi
+        if ! tar -xzf "${WORK}/${SCANNER_TGZ}" -C "${WORK}"; then
+          bail error error "could not extract ${SCANNER_TGZ}"
+        fi
+        [ -f "${WORK}/visiblaze-image" ] || fatal "${SCANNER_TGZ} did not contain visiblaze-image"
+        chmod +x "${WORK}/visiblaze-image"
+        echo "scanner-version=${SCANNER_VERSION}" >> "$GITHUB_OUTPUT"
+
+        # ── syft: digest-pinned, as the SCA action pins Trivy ──
+        echo "visiblaze-image: fetching syft ${SYFT_VERSION} (${ARCH})"
+        if ! curl -fsSL --retry 3 --retry-connrefused -o "${WORK}/syft.tar.gz" "${SYFT_URL}"; then
+          bail error error "could not download syft from ${SYFT_URL}"
+        fi
+        verify_sha256 "${WORK}/syft.tar.gz" "$SYFT_SHA"
+        if ! tar -xzf "${WORK}/syft.tar.gz" -C "${WORK}" syft; then
+          bail error error "could not extract syft"
+        fi
+        chmod +x "${WORK}/syft"
+
+        # ── Scan ──
+        SCAN_ARGS=(scan --image "$IN_IMAGE" --out "${OUT}/scan.json" --sbom-out "${OUT}/sbom.cdx.json" --syft "${WORK}/syft")
+        [ -n "$IN_PLATFORM" ] && SCAN_ARGS+=(--platform "$IN_PLATFORM")
+        [ -n "$IN_NAME" ] && SCAN_ARGS+=(--name "$IN_NAME")
+        [ -n "$IN_DOCKERFILE" ] && SCAN_ARGS+=(--dockerfile "$IN_DOCKERFILE")
+        if [ -n "$IN_SARIF_OUTPUT" ]; then
+          # Inside the checkout, never through a symlink: a pull request can commit a link at the
+          # name, or at a directory on the way to it, that points at a file of the runner's.
+          case "${IN_SARIF_OUTPUT}" in
+            /*|*..*) fatal "sarif-output '${IN_SARIF_OUTPUT}' must be a relative path inside the workspace" ;;
+          esac
+          WS_REAL="$(cd "${GH_WORKSPACE}" 2>/dev/null && pwd -P)" || fatal "could not resolve the workspace"
+          SARIF_PATH="${GH_WORKSPACE}/${IN_SARIF_OUTPUT}"
+          SARIF_PARENT="$(dirname "$SARIF_PATH")"
+          if [ -d "$SARIF_PARENT" ]; then
+            case "$(cd "$SARIF_PARENT" && pwd -P)" in
+              "$WS_REAL"|"$WS_REAL"/*) ;;
+              *) fatal "sarif-output '${IN_SARIF_OUTPUT}' resolves outside the checkout — refusing to write there" ;;
+            esac
+          fi
+          [ -L "$SARIF_PATH" ] && fatal "sarif-output '${IN_SARIF_OUTPUT}' is a symlink in the checkout — refusing to write through it"
+          SCAN_ARGS+=(--sarif-out "$SARIF_PATH")
+          echo "sarif-file=${SARIF_PATH}" >> "$GITHUB_OUTPUT"
+        fi
+        if ! "${WORK}/visiblaze-image" "${SCAN_ARGS[@]}"; then
+          bail error error "the scan failed; see the output above"
+        fi
+        echo "sbom-file=${OUT}/sbom.cdx.json" >> "$GITHUB_OUTPUT"
+
+        # json_get FILE EXPR: a value from a JSON file with jq, else python3, else empty.
+        json_get() {
+          if command -v jq >/dev/null 2>&1; then
+            jq -r "$2 // empty" "$1" 2>/dev/null
+          elif command -v python3 >/dev/null 2>&1; then
+            python3 -c 'import json,sys
+        d=json.load(open(sys.argv[1]))
+        for k in sys.argv[2].strip(".").split("."):
+            d=d.get(k) if isinstance(d,dict) else None
+        print("" if d is None else (str(d).lower() if isinstance(d,bool) else d))' "$1" "$2" 2>/dev/null
+          fi
+        }
+        echo "config-digest=$(json_get "${OUT}/scan.json" .subject.config_digest)" >> "$GITHUB_OUTPUT"
+
+        if [ "$DRY_RUN" = "true" ]; then
+          echo "visiblaze-image: dry run — scanned, nothing sent"
+          echo "status=dry-run" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        # ── A pull request from a fork ──
+        #
+        # GitHub gives it no OIDC token, so the platform cannot judge the image. Said plainly and
+        # then treated as "no verdict": fail-on-error decides, as for any image that was not
+        # judged, because a gate placed before `docker push` must not be read as a pass.
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ "${GH_EVENT:-}" = "pull_request" ] \
+           && [ -n "${PR_HEAD_REPO:-}" ] && [ "${PR_HEAD_REPO}" != "${GH_REPOSITORY:-}" ]; then
+          echo "blocks=false" >> "$GITHUB_OUTPUT"
+          bail no-verdict warning "this pull request comes from a fork (${PR_HEAD_REPO}), and GitHub issues no OIDC token to fork pull requests; the image was scanned but not sent, so it was not judged"
+        fi
+
+        # ── Submit and wait ──
+        rc=0
+        "${WORK}/visiblaze-image" submit --in "${OUT}/scan.json" --sbom "${OUT}/sbom.cdx.json" \
+          --api "$IN_API" --tenant "$IN_TENANT" --repo-key "$REPO_KEY" \
+          --verdict-timeout "$IN_VERDICT_TIMEOUT" --verdict-out "${OUT}/verdict.json" || rc=$?
+
+        if [ -s "${OUT}/verdict.json" ]; then
+          V="${OUT}/verdict.json"
+          echo "verdict-file=${V}" >> "$GITHUB_OUTPUT"
+          echo "scan-id=$(json_get "$V" .scan_id)" >> "$GITHUB_OUTPUT"
+          echo "decision=$(json_get "$V" .decision)" >> "$GITHUB_OUTPUT"
+          echo "critical=$(json_get "$V" .counts.image_vuln.critical)" >> "$GITHUB_OUTPUT"
+          echo "high=$(json_get "$V" .counts.image_vuln.high)" >> "$GITHUB_OUTPUT"
+        fi
+
+        case "$rc" in
+          0)
+            # pass, warn, or a fail the policy withholds.
+            DECISION="$(json_get "${OUT}/verdict.json" .decision)"
+            WITHHELD="$(json_get "${OUT}/verdict.json" .withheld)"
+            if [ "$DECISION" = "fail" ] && [ -n "$WITHHELD" ]; then STATUS=withheld; else STATUS="${DECISION:-pass}"; fi
+            echo "status=${STATUS}" >> "$GITHUB_OUTPUT"
+            echo "blocks=false" >> "$GITHUB_OUTPUT"
+            exit 0
+            ;;
+          2)
+            # The platform's verdict blocks this image. Not subject to fail-on-error: this is the
+            # gate doing its job, and the reasons are in the output above.
+            echo "status=blocked" >> "$GITHUB_OUTPUT"
+            echo "blocks=true" >> "$GITHUB_OUTPUT"
+            echo "::error::visiblaze-image: the image is blocked by this repository's policy; do not push it"
+            exit 2
+            ;;
+          3)
+            echo "blocks=false" >> "$GITHUB_OUTPUT"
+            bail no-verdict warning "no verdict arrived within ${IN_VERDICT_TIMEOUT}, or the platform could not produce one; the image was not judged"
+            ;;
+          *)
+            echo "blocks=false" >> "$GITHUB_OUTPUT"
+            bail error error "the submission failed (exit ${rc}); see the message above"
+            ;;
+        esac
