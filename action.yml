@@ -3,7 +3,8 @@
 # ── What it does ──
 #
 # Scans the image on your runner (packages with syft, secrets in every layer, ENV and build history,
-# image configuration and build commands), sends the scan to Visiblaze with this job's OIDC token,
+# image configuration and build commands, and malware with the YARA-X rules Visiblaze's registry
+# scanner uses), sends the scan to Visiblaze with this job's OIDC token,
 # and waits for the platform's verdict: CVEs matched against Visiblaze's feeds, judged by your
 # repository's policy, and signed. It exits 2 when the verdict blocks the image, so a `docker push`
 # placed after it never runs for a blocked image.
@@ -16,8 +17,8 @@
 #
 # ── What this costs you ──
 #
-# Three pinned downloads: the scanner, syft, and cosign to verify the scanner's signature. Every
-# one is checked against a digest in pins.env before it runs.
+# Four pinned downloads: the scanner, syft, yr (YARA-X, for the malware check) and cosign to verify
+# the scanner's signature. Every one is checked against a digest in pins.env before it runs.
 name: Visiblaze image scan
 description: Scan a container image built in this job and gate on Visiblaze's verdict before it is pushed.
 author: Visiblaze
@@ -37,7 +38,10 @@ inputs:
     required: false
     default: ''
   platform:
-    description: The platform to scan when the image holds several, as os/arch. Defaults to the only one, else linux/amd64.
+    description: >-
+      Scan only this platform of a multi-platform image, as os/arch. By default every platform of a
+      multi-platform image (an oci-dir from buildx --platform, or a multi-arch registry reference) is
+      scanned and judged, and one blocked platform blocks the image.
     required: false
     default: ''
   name:
@@ -72,6 +76,13 @@ inputs:
     description: Scan only, and send nothing.
     required: false
     default: 'false'
+  malware:
+    description: >-
+      Check the image for malware (known-bad programs such as crypto miners and backdoors, and
+      suspicious third-party package code). A known-bad program blocks the image under any
+      enforcing policy. false skips the check, and the scan says it was not checked.
+    required: false
+    default: 'true'
   sarif-output:
     description: Also write secret findings as SARIF 2.1.0 to this path.
     required: false
@@ -91,8 +102,15 @@ outputs:
     description: The platform's id for this scan.
     value: ${{ steps.scan.outputs.scan-id }}
   config-digest:
-    description: The image's config digest (its image ID), which the verdict is keyed by.
+    description: >-
+      The image's config digest (its image ID), which the verdict is keyed by. For a multi-platform
+      image, the config digests of every platform, comma-separated.
     value: ${{ steps.scan.outputs.config-digest }}
+  index-digest:
+    description: >-
+      The multi-platform image index the platforms were scanned from (the digest a pod pulling the
+      multi-arch image names). Empty for a single-platform image.
+    value: ${{ steps.scan.outputs.index-digest }}
   critical:
     description: Critical CVEs in the verdict.
     value: ${{ steps.scan.outputs.critical }}
@@ -100,10 +118,14 @@ outputs:
     description: High CVEs in the verdict.
     value: ${{ steps.scan.outputs.high }}
   verdict-file:
-    description: The verdict as JSON.
+    description: >-
+      The verdict as JSON. For a multi-platform image, the most severe platform's verdict; each
+      platform's is beside it as verdict.<os>-<arch>.json.
     value: ${{ steps.scan.outputs.verdict-file }}
   sbom-file:
-    description: The CycloneDX SBOM.
+    description: >-
+      The CycloneDX SBOM. For a multi-platform image each platform's is beside it as
+      sbom.cdx.<os>-<arch>.json, and this output is empty.
     value: ${{ steps.scan.outputs.sbom-file }}
   sarif-file:
     description: The SARIF file, when sarif-output was set.
@@ -132,6 +154,7 @@ runs:
         IN_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
         IN_DRY_RUN: ${{ inputs.dry-run }}
         IN_SARIF_OUTPUT: ${{ inputs.sarif-output }}
+        IN_MALWARE: ${{ inputs.malware }}
         ACTION_PATH: ${{ github.action_path }}
         GH_REPO_ID: ${{ github.repository_id }}
         GH_WORKSPACE: ${{ github.workspace }}
@@ -153,7 +176,8 @@ runs:
         }
         DRY_RUN="$(norm_bool dry-run "${IN_DRY_RUN}")"
         FAIL_CLOSED="$(norm_bool fail-on-error "${IN_FAIL_ON_ERROR}")"
-        if [ "$DRY_RUN" = "invalid" ] || [ "$FAIL_CLOSED" = "invalid" ]; then
+        MALWARE="$(norm_bool malware "${IN_MALWARE:-true}")"
+        if [ "$DRY_RUN" = "invalid" ] || [ "$FAIL_CLOSED" = "invalid" ] || [ "$MALWARE" = "invalid" ]; then
           echo "status=error" >> "$GITHUB_OUTPUT"
           exit 1
         fi
@@ -339,6 +363,32 @@ runs:
 
         # ── Scan ──
         SCAN_ARGS=(scan --image "$IN_IMAGE" --out "${OUT}/scan.json" --sbom-out "${OUT}/sbom.cdx.json" --syft "${WORK}/syft")
+
+        # ── yr: digest-pinned, for the malware check ──
+        # Only for a scanner release that has the check (it lists --yr); an older pinned release
+        # scans as before and its payload says malware was not checked.
+        if "${WORK}/visiblaze-image" help 2>&1 | grep -q -- '--yr'; then
+          if [ "$MALWARE" = "true" ]; then
+            need YR_VERSION "YR_URL_LINUX_${ARCH_KEY}" "YR_SHA256_LINUX_${ARCH_KEY}"
+            YR_URL="$(pinned "YR_URL_LINUX_${ARCH_KEY}")"
+            YR_SHA="$(pinned "YR_SHA256_LINUX_${ARCH_KEY}")"
+            echo "visiblaze-image: fetching yr ${YR_VERSION} (${ARCH})"
+            if ! curl -fsSL --retry 3 --retry-connrefused -o "${WORK}/yr.tar.gz" "${YR_URL}"; then
+              bail error error "could not download yr from ${YR_URL}"
+            fi
+            verify_sha256 "${WORK}/yr.tar.gz" "$YR_SHA"
+            mkdir -p "${WORK}/yr-x"
+            if ! tar -xzf "${WORK}/yr.tar.gz" -C "${WORK}/yr-x"; then
+              bail error error "could not extract yr"
+            fi
+            YR_BIN="$(find "${WORK}/yr-x" -type f -name yr | head -n 1)"
+            [ -n "$YR_BIN" ] || bail error error "the yr archive did not contain yr"
+            chmod +x "$YR_BIN"
+            SCAN_ARGS+=(--yr "$YR_BIN")
+          else
+            SCAN_ARGS+=(--malware off)
+          fi
+        fi
         [ -n "$IN_PLATFORM" ] && SCAN_ARGS+=(--platform "$IN_PLATFORM")
         [ -n "$IN_NAME" ] && SCAN_ARGS+=(--name "$IN_NAME")
         [ -n "$IN_DOCKERFILE" ] && SCAN_ARGS+=(--dockerfile "$IN_DOCKERFILE")
@@ -364,7 +414,8 @@ runs:
         if ! "${WORK}/visiblaze-image" "${SCAN_ARGS[@]}"; then
           bail error error "the scan failed; see the output above"
         fi
-        echo "sbom-file=${OUT}/sbom.cdx.json" >> "$GITHUB_OUTPUT"
+        # A multi-platform image writes one SBOM per platform beside this name, and no file at it.
+        [ -f "${OUT}/sbom.cdx.json" ] && echo "sbom-file=${OUT}/sbom.cdx.json" >> "$GITHUB_OUTPUT"
 
         # json_get FILE EXPR: a value from a JSON file with jq, else python3, else empty.
         json_get() {
@@ -378,7 +429,20 @@ runs:
         print("" if d is None else (str(d).lower() if isinstance(d,bool) else d))' "$1" "$2" 2>/dev/null
           fi
         }
-        echo "config-digest=$(json_get "${OUT}/scan.json" .subject.config_digest)" >> "$GITHUB_OUTPUT"
+        # scan.json is a payload, or, for a multi-platform image, the list of its platforms' payloads
+        # (kind visiblaze-image-platforms) that submit reads the same way.
+        if [ "$(json_get "${OUT}/scan.json" .kind)" = "visiblaze-image-platforms" ]; then
+          if command -v jq >/dev/null 2>&1; then
+            CFGS="$(jq -r '[.scans[].config_digest] | join(",")' "${OUT}/scan.json" 2>/dev/null)"
+          else
+            CFGS="$(python3 -c 'import json,sys; print(",".join(s["config_digest"] for s in json.load(open(sys.argv[1]))["scans"]))' "${OUT}/scan.json" 2>/dev/null)"
+          fi
+          echo "config-digest=${CFGS}" >> "$GITHUB_OUTPUT"
+          echo "index-digest=$(json_get "${OUT}/scan.json" .index_digest)" >> "$GITHUB_OUTPUT"
+        else
+          echo "config-digest=$(json_get "${OUT}/scan.json" .subject.config_digest)" >> "$GITHUB_OUTPUT"
+          echo "index-digest=$(json_get "${OUT}/scan.json" .subject.index_digest)" >> "$GITHUB_OUTPUT"
+        fi
 
         if [ "$DRY_RUN" = "true" ]; then
           echo "visiblaze-image: dry run — scanned, nothing sent"

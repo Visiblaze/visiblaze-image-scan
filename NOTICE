@@ -14,13 +14,59 @@ APIs, which are provided under a separate commercial agreement.
 THIRD-PARTY SOFTWARE
 --------------------
 
-Nothing is downloaded from a third party at run time.
+This action downloads four programs on your runner. Each is pinned by digest in pins.env and
+checked before it runs; exact versions are in pins.env.
 
-This action downloads and executes exactly one binary, ours, verified against a
-digest pinned in pins.env before it runs. It fetches nothing else, from anyone.
+  1. visiblaze-image, the Visiblaze scanner, from Visiblaze's own release (signature checked with
+     cosign as well as by digest).
+  2. Syft - https://github.com/anchore/syft
+     Copyright Anchore, Inc. Licensed under the Apache License, Version 2.0.
+     Builds the image's package list.
+  3. YARA-X (yr) - https://github.com/VirusTotal/yara-x
+     Copyright The YARA-X Authors. Licensed under the BSD 3-Clause License.
+     Runs the malware rules below.
+  4. cosign - https://github.com/sigstore/cosign
+     Copyright The Sigstore Authors. Licensed under the Apache License, Version 2.0.
+     Checks the scanner's release signature.
 
-The scanner does, however, EMBED a rule pack that includes detection rules
-derived from Trivy:
+Syft, YARA-X and cosign are downloaded unmodified from their own upstream releases. They are not
+part of this repository and are not covered by its licence; each stays under its own licence.
+
+
+RULES BUILT INTO THE SCANNER
+----------------------------
+
+The visiblaze-image binary embeds third-party detection rules. These rules are NOT covered by
+this repository's Apache-2.0 licence: each set keeps its own licence, and the licence files ship
+inside every visiblaze-image release archive next to the binary.
+
+signature-base - https://github.com/Neo23x0/signature-base
+    Copyright Florian Roth / Nextron Systems.
+    Licensed under the Detection Rule License (DRL) 1.1:
+    https://github.com/Neo23x0/signature-base/blob/master/LICENSE
+    Full text: LICENSE-signature-base in the release archive.
+
+    A small set of malware rules (crypto miners, Kinsing, Mirai, ELF anomalies), used unchanged.
+    As the DRL requires, every malware result this action reports (SARIF and console output)
+    names the author of the rule that matched.
+
+Malcontent - https://github.com/chainguard-dev/malcontent
+    Copyright Chainguard, Inc.
+    Licensed under the Apache License, Version 2.0.
+    Full text: LICENSE-malcontent in the release archive.
+
+    The rule files that contain Malcontent's "critical" rules (backdoors, web shells, reverse
+    shells, credential stealers), used unchanged. Malcontent's bundled third-party collections
+    are not taken. A few of these files carry rules written by other authors (for example
+    Florian Roth); each match names its own rule's author.
+
+GuardDog - https://github.com/DataDog/guarddog
+    Copyright 2022-Present Datadog, Inc.
+    Licensed under the Apache License, Version 2.0.
+    Full text and Datadog's NOTICE: LICENSE-guarddog and NOTICE-guarddog in the release archive.
+
+    GuardDog's source-code YARA rules, used unchanged, to flag malicious behaviour in
+    third-party packages inside the image.
 
 Trivy - https://github.com/aquasecurity/trivy
     Copyright Aqua Security Software Ltd.
@@ -32,11 +78,5 @@ Trivy - https://github.com/aquasecurity/trivy
     scanned by both engines reports one finding rather than two. No Trivy code is
     linked, bundled or executed by this action.
 
-    A copy of the Apache License, Version 2.0 is in LICENSE, which is the same
-    licence this repository is under.
-
-That is a deliberate difference from the Visiblaze SAST action, which downloads
-Opengrep and therefore also downloads cosign to verify Opengrep's signature.
-Credential detection is regular expressions over text, so implementing it in our
-own scanner leaves one artefact to trust instead of three — and no upstream
-project whose release process could change under us.
+Visiblaze is not affiliated with or endorsed by Nextron Systems, Chainguard, Datadog, Aqua Security,
+Anchore, VirusTotal or the Sigstore project.

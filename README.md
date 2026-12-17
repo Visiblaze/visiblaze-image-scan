@@ -46,7 +46,7 @@ run. See [examples/visiblaze-image.yml](examples/visiblaze-image.yml).
 | `tenant` | required | Your Visiblaze tenant id |
 | `api-url` | required | Your Visiblaze endpoint; must be an origin listed in `pins.env` |
 | `repo-key` | this repository | `"<provider>#<external_id>"` |
-| `platform` | the only one, else `linux/amd64` | For a multi-platform image |
+| `platform` | every platform | Scan only this platform of a multi-platform image |
 | `name` | the tag | A display name |
 | `verdict-timeout` | `120s` | How long to wait for the verdict |
 | `fail-on-error` | `false` | Fail the job when no verdict arrives or the submission is refused. A blocked image fails it either way |
@@ -57,7 +57,17 @@ run. See [examples/visiblaze-image.yml](examples/visiblaze-image.yml).
 
 `status` is `pass`, `warn`, `withheld` (a fail your policy does not let block), `blocked`,
 `no-verdict`, `error` or `dry-run`. Also: `decision`, `blocks`, `scan-id`, `config-digest`,
-`critical`, `high`, `verdict-file`, `sbom-file`, `sarif-file` and `scanner-version`.
+`index-digest`, `critical`, `high`, `verdict-file`, `sbom-file`, `sarif-file` and `scanner-version`.
+
+## Multi-platform images
+
+An image built for several platforms (`docker buildx build --platform linux/amd64,linux/arm64
+--output type=oci,...`, passed as `oci-dir:`, or a multi-arch registry reference) is scanned once per
+platform. Each platform is judged on its own, by its own config digest, and the verdict blocks the
+image when **any** platform is blocked. `config-digest` lists every platform's, `index-digest` is the
+image index's, and `verdict-file` holds the most severe platform's verdict with each platform's
+beside it. Push the scanned layout with its digests preserved (for example `skopeo copy --all
+--preserve-digests oci:DIR docker://REF`) so the index your cluster pulls is the one that was judged.
 
 ## Exit codes
 

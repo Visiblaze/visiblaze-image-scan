@@ -58,8 +58,13 @@ while [ $# -gt 0 ]; do
 done
 case "$cmd" in
   scan)
-    printf '{"subject":{"config_digest":"sha256:%064d"}}' 7 > "$out"
-    echo '{"bomFormat":"CycloneDX"}' > "$sbom"
+    if [ -n "${STUB_MULTI:-}" ]; then
+      # A multi-platform image: --out lists the platforms, and no SBOM is written at --sbom-out.
+      printf '{"kind":"visiblaze-image-platforms","schema_version":1,"index_digest":"sha256:%064d","scans":[{"platform":"linux/amd64","config_digest":"sha256:%064d","payload":"scan.linux-amd64.json"},{"platform":"linux/arm64","config_digest":"sha256:%064d","payload":"scan.linux-arm64.json"}]}' 9 7 8 > "$out"
+    else
+      printf '{"subject":{"config_digest":"sha256:%064d"}}' 7 > "$out"
+      echo '{"bomFormat":"CycloneDX"}' > "$sbom"
+    fi
     exit "${STUB_SCAN_RC:-0}" ;;
   submit)
     if [ -n "${STUB_DECISION:-}" ]; then
@@ -206,6 +211,12 @@ run "a dry run scans and sends nothing"    0 "dry run" IN_DRY_RUN=true
 expect_output status dry-run
 expect_output config-digest "sha256:$(printf '%064d' 7)"
 if submitted; then echo "  FAIL  a dry run called submit"; FAIL=$((FAIL+1)); fi
+
+rm -f "${WORKROOT}/rt/visiblaze-image/sbom.cdx.json"
+run "a multi-platform image reports every platform"  0 "dry run" IN_DRY_RUN=true STUB_MULTI=1
+expect_output config-digest "sha256:$(printf '%064d' 7),sha256:$(printf '%064d' 8)"
+expect_output index-digest "sha256:$(printf '%064d' 9)"
+if [ -n "$(output sbom-file)" ]; then echo "  FAIL  sbom-file names a file a multi-platform scan does not write"; FAIL=$((FAIL+1)); fi
 
 run "a pass continues the job"             0 "fetching syft" STUB_DECISION=pass
 expect_output status pass; expect_output blocks false; expect_output scan-id scan-1; expect_output critical 1
