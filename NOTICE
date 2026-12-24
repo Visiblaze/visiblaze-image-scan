@@ -80,3 +80,11 @@ Trivy - https://github.com/aquasecurity/trivy
 
 Visiblaze is not affiliated with or endorsed by Nextron Systems, Chainguard, Datadog, Aqua Security,
 Anchore, VirusTotal or the Sigstore project.
+
+OpenSSF malicious packages - https://github.com/ossf/malicious-packages
+    Copyright the OpenSSF malicious-packages contributors.
+    Licensed under the Apache License, Version 2.0.
+    Full text: LICENSE-malicious-packages in the release archive.
+
+    The npm and PyPI advisories, compiled into known-bad-packages.json, to flag known-malicious
+    packages.
